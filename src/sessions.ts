@@ -1773,7 +1773,7 @@ export async function cwdForCodexTranscript(path: string): Promise<string | null
 export async function listResumable(
   opts: { limit?: number; excludeIds?: Set<string> } = {},
 ): Promise<ResumableSession[]> {
-  const limit = Math.max(1, Math.min(100, opts.limit ?? 30));
+  const limit = Math.max(1, Math.min(1000, opts.limit ?? 30));
   const exclude = opts.excludeIds ?? new Set<string>();
   let dirs: string[];
   try {

@@ -2017,6 +2017,7 @@ export function App() {
   const [agents, setAgents] = useState<Agent[]>([]);
   const [codingAgents, setCodingAgents] = useState<CodingAgentInfo[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [historySessions, setHistorySessions] = useState<ResumableSession[]>([]);
   const [users, setUsers] = useState<User[]>([]);
   const [repos, setRepos] = useState<Repo[]>([]);
   // Legacy report-view selector — retained so the old AgentView effects compile,
@@ -2142,6 +2143,13 @@ export function App() {
     };
   }, [loading, tab]);
 
+  const refreshHistorySessions = useCallback(async () => {
+    const payload = await api<{ sessions: ResumableSession[] }>(
+      `/api/sessions/resumable?limit=${HISTORY_SESSION_LIMIT}`,
+    );
+    setHistorySessions(payload.sessions ?? []);
+  }, []);
+
   const loadCore = useCallback(async () => {
     const tasks = [
       // These power secondary/legacy settings surfaces. During a rolling deploy
@@ -2160,6 +2168,7 @@ export function App() {
         // payload must degrade to an empty live view rather than crash.
         setSessions(payload.sessions ?? []);
       }),
+      refreshHistorySessions().catch(() => setHistorySessions([])),
       api<{ users: User[] }>("/api/users").then((payload) =>
         setUsers(payload.users ?? []),
       ),
@@ -2170,7 +2179,7 @@ export function App() {
     const results = await Promise.allSettled(tasks);
     const failed = results.find((result) => result.status === "rejected");
     if (failed?.status === "rejected") throw failed.reason;
-  }, []);
+  }, [refreshHistorySessions]);
 
   // Sessions the user just deleted. The server's list can lag a beat (tmux pane
   // still tearing down), and the 5s poll below would otherwise resurrect a card
@@ -2314,6 +2323,13 @@ export function App() {
     return () => clearInterval(id);
   }, [refreshSessions, refreshAuto]);
 
+  useEffect(() => {
+    const id = setInterval(() => {
+      refreshHistorySessions().catch(() => {});
+    }, 30000);
+    return () => clearInterval(id);
+  }, [refreshHistorySessions]);
+
   // Refresh the user roster when the tab regains focus. The roster rarely
   // changes, so it isn't worth the 5s poll above — but avatars carry a
   // time-bucketed cache-buster (see gravatar()), so refetching on focus is how
@@ -2449,9 +2465,10 @@ export function App() {
           ...repos.map((repo) => repoProject(repo)),
           ...autoAgents.map((agent) => autoAgentProject(agent, repos)),
           ...userScopedSessions.map((s) => s.project).filter((p): p is string => !!p),
+          ...historySessions.map((s) => s.project).filter(Boolean),
         ]),
       ).sort((a, b) => shortProject(a).localeCompare(shortProject(b))),
-    [autoAgents, repos, userScopedSessions],
+    [autoAgents, historySessions, repos, userScopedSessions],
   );
 
   // If the chosen project is no longer a known repo and has no visible session,
@@ -2467,6 +2484,24 @@ export function App() {
     if (projectFilter === "__all") return userScopedSessions;
     return userScopedSessions.filter((session) => session.project === projectFilter);
   }, [userScopedSessions, projectFilter]);
+
+  const liveSessionIds = useMemo(
+    () => new Set(allLiveSessions.map((session) => session.sessionId).filter((id): id is string => !!id)),
+    [allLiveSessions],
+  );
+
+  const projectScopedHistorySessions = useMemo(
+    () =>
+      historySessions
+        .filter((session) => !liveSessionIds.has(session.sessionId))
+        .filter((session) => projectFilter === "__all" || session.project === projectFilter)
+        .sort(
+          (a, b) =>
+            (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0) ||
+            a.sessionId.localeCompare(b.sessionId),
+        ),
+    [historySessions, liveSessionIds, projectFilter],
+  );
 
   const projectScopedAutoAgents = useMemo(() => {
     if (projectFilter === "__all") return autoAgents;
@@ -2565,6 +2600,32 @@ export function App() {
   // pinned; rail-only rows keep using lightweight list/status data.
   const expandedIds = useExpandedIds(liveSessions, false);
   const liveStream = useLiveSessionStream(liveSessions, expandedIds);
+
+  const resumeHistorySession = useCallback(
+    (sessionId: string) => {
+      const owner =
+        (userFilter !== "__all" && userFilter !== "__unassigned" ? userFilter : "") ||
+        localStorage.getItem("lfg_user") ||
+        users[0]?.email ||
+        "";
+      toast.promise(
+        api("/api/sessions/resume", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId, user: owner || undefined }),
+        }).then(async () => {
+          setTab("live");
+          await Promise.all([refreshSessions(), refreshHistorySessions()]);
+        }),
+        {
+          loading: "Resuming session...",
+          success: "Session resumed",
+          error: (err) => (err instanceof Error ? err.message : "Couldn't resume session"),
+        },
+      );
+    },
+    [refreshHistorySessions, refreshSessions, userFilter, users],
+  );
 
   function toggleTheme() {
     const next = !document.documentElement.classList.contains("dark");
@@ -2919,6 +2980,7 @@ export function App() {
         {tab === "live" ? (
           <LiveView
             sessions={liveSessions}
+            historySessions={projectScopedHistorySessions}
             users={users}
             userFilter={userFilter}
             projectFilter={projectFilter}
@@ -2931,6 +2993,7 @@ export function App() {
             onOptimisticMessage={liveStream.addOptimisticMessage}
             onRefresh={refreshSessions}
             onRemove={removeSession}
+            onResumeSession={resumeHistorySession}
             onNew={() =>
               isMobile ? setComposerFocusNonce((n) => n + 1) : setNewOpen(true)
             }
@@ -3680,6 +3743,7 @@ function useStableBusy(busyBySid: Record<string, boolean>, delay = 2500) {
 // with no messages/queue — these constants keep the reference identical.
 const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_QUEUE: QueueMsg[] = [];
+const HISTORY_SESSION_LIMIT = 1000;
 
 function LiveView({
   // Defense-in-depth: `sessions`/`findings`/`autoAgents` are read via `.length`
@@ -3687,6 +3751,7 @@ function LiveView({
   // layer already guards these to [], but default here too so any future caller
   // passing `undefined` degrades to an empty render instead of crashing the view.
   sessions = [],
+  historySessions = [],
   users,
   userFilter,
   projectFilter,
@@ -3699,12 +3764,14 @@ function LiveView({
   onOptimisticMessage,
   onRefresh,
   onRemove,
+  onResumeSession,
   onNew,
   findings = [],
   autoAgents = [],
   onOpenFinding,
 }: {
   sessions: Session[];
+  historySessions: ResumableSession[];
   users: User[];
   userFilter: string;
   projectFilter: string;
@@ -3717,6 +3784,7 @@ function LiveView({
   onOptimisticMessage: (sid: string, text: string) => void;
   onRefresh: () => Promise<void>;
   onRemove: (sid: string) => void;
+  onResumeSession: (sessionId: string) => void;
   onNew: () => void;
   findings: AutoFinding[];
   autoAgents: AutoAgent[];
@@ -3727,7 +3795,7 @@ function LiveView({
   // so it can switch which session it shows without unmounting. `origin` anchors
   // the open/close morph to the title the user long-pressed.
   const [sheet, setSheet] = useState<{ sid: string; origin: DOMRect } | null>(null);
-  if (!sessions.length && !findings.length) {
+  if (!sessions.length && !findings.length && !historySessions.length) {
     return (
       <div className="flex min-h-[60dvh] flex-col items-center justify-center gap-3 text-center">
         <div className="flex size-14 items-center justify-center rounded-2xl bg-muted">
@@ -3802,11 +3870,19 @@ function LiveView({
       />
     </ErrorBoundary>
   );
+  const renderHistoryCard = (session: ResumableSession) => (
+    <HistorySessionCard
+      key={session.sessionId}
+      session={session}
+      onResume={onResumeSession}
+    />
+  );
 
   if (isWide) {
     return (
       <RailStage
         sessions={sessions}
+        historySessions={historySessions}
         users={users}
         projectFilter={projectFilter}
         messagesBySid={messagesBySid}
@@ -3818,6 +3894,7 @@ function LiveView({
         onOptimisticMessage={onOptimisticMessage}
         onRefresh={onRefresh}
         onRemove={onRemove}
+        onResumeSession={onResumeSession}
         findings={findings}
         nameFor={nameFor}
         onOpenFinding={onOpenFinding}
@@ -3884,6 +3961,18 @@ function LiveView({
           </div>
         </section>
       ) : null}
+      {historySessions.length ? (
+        <section>
+          <CategoryHeader
+            label="History"
+            count={historySessions.length}
+            dotClass="bg-muted-foreground/40"
+          />
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-2">
+            {historySessions.map(renderHistoryCard)}
+          </div>
+        </section>
+      ) : null}
     </div>
     {sheet && sheetSession ? (
       <SessionTitleSheet
@@ -3914,6 +4003,7 @@ function LiveView({
 // is confined to the small status dot in the rail. Up to 4 columns.
 function RailStage({
   sessions = [],
+  historySessions = [],
   users,
   projectFilter,
   messagesBySid,
@@ -3925,12 +4015,14 @@ function RailStage({
   onOptimisticMessage,
   onRefresh,
   onRemove,
+  onResumeSession,
   findings = [],
   nameFor,
   onOpenFinding,
   onNew,
 }: {
   sessions: Session[];
+  historySessions: ResumableSession[];
   users: User[];
   projectFilter: string;
   messagesBySid: Record<string, Message[]>;
@@ -3942,6 +4034,7 @@ function RailStage({
   onOptimisticMessage: (sid: string, text: string) => void;
   onRefresh: () => Promise<void>;
   onRemove: (sid: string) => void;
+  onResumeSession: (sessionId: string) => void;
   findings: AutoFinding[];
   nameFor: (id: string) => string;
   onOpenFinding: (f: AutoFinding) => void;
@@ -4400,6 +4493,19 @@ function RailStage({
       </RailGroup>
     ) : null;
 
+  const historyRailGroup = historySessions.length ? (
+    <RailGroup label="History" count={historySessions.length} collapsed={railCollapsed}>
+      {historySessions.map((session) => (
+        <HistoryRailItem
+          key={session.sessionId}
+          session={session}
+          collapsed={railCollapsed}
+          onResume={onResumeSession}
+        />
+      ))}
+    </RailGroup>
+  ) : null;
+
   return (
     <div className="flex h-full min-h-0 gap-3">
       <aside
@@ -4409,7 +4515,7 @@ function RailStage({
         <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border px-2.5">
           {!railCollapsed ? (
             <span className="min-w-0 flex-1 truncate text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              Sessions · {sessions.length}
+              Sessions · {sessions.length + historySessions.length}
             </span>
           ) : null}
           <button
@@ -4439,6 +4545,7 @@ function RailStage({
                 </RailGroup>
               ))}
               {autoRailGroup}
+              {historyRailGroup}
             </>
           ) : (
             <>
@@ -4453,6 +4560,7 @@ function RailStage({
                   {idle.map(renderRailItem)}
                 </RailGroup>
               ) : null}
+              {historyRailGroup}
             </>
           )}
         </div>
@@ -4514,7 +4622,13 @@ function RailStage({
         ) : (
           <div className="flex h-full flex-1 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border text-center text-sm text-muted-foreground">
             <MessageSquare className="size-6" />
-            <span>Select a session from the rail to open it here.</span>
+            <span>
+              {sessions.length
+                ? "Select a session from the rail to open it here."
+                : historySessions.length
+                  ? "Resume a history session from the rail to reopen it."
+                  : "Select a session from the rail to open it here."}
+            </span>
           </div>
         )}
       </div>
@@ -4774,6 +4888,110 @@ const RailItem = memo(function RailItem({
         ) : null}
       </div>
     </div>
+  );
+});
+
+function titleForHistorySession(session: ResumableSession) {
+  return (
+    session.title ||
+    session.lastUserText ||
+    session.project ||
+    session.sessionId.slice(0, 8) ||
+    "session"
+  );
+}
+
+function historyMeta(session: ResumableSession) {
+  const agent = session.agent === "codex" ? "codex" : "claude";
+  return `${agent} · ${shortProject(session.project)} · ${timeAgo(session.lastActivityAt)}`;
+}
+
+function HistorySessionCard({
+  session,
+  onResume,
+}: {
+  session: ResumableSession;
+  onResume: (sessionId: string) => void;
+}) {
+  const title = titleForHistorySession(session);
+  const subtitle = session.lastUserText && session.lastUserText !== title ? session.lastUserText : null;
+  return (
+    <section className="live-pane flex min-w-0 items-center gap-3 rounded-xl border border-border bg-card px-3 py-2.5">
+      <span className="relative flex size-8 shrink-0 items-center justify-center">
+        <img
+          src={agentIconSrc(session.agent)}
+          alt={agentIconAlt(session.agent)}
+          className="size-7 rounded-md"
+        />
+        <span className="absolute -bottom-0.5 -right-0.5 grid size-4 place-items-center rounded-full bg-card text-muted-foreground ring-2 ring-card">
+          <RotateCcw className="size-2.5" />
+        </span>
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-sm font-medium text-foreground">{title}</span>
+        <span className="block truncate text-xs text-muted-foreground">{historyMeta(session)}</span>
+        {subtitle ? (
+          <span className="mt-0.5 block truncate text-xs text-muted-foreground/80">
+            {subtitle}
+          </span>
+        ) : null}
+      </span>
+      <Button
+        size="sm"
+        variant="secondary"
+        onClick={() => onResume(session.sessionId)}
+        className="shrink-0"
+      >
+        <RotateCcw className="size-3.5" />
+        Resume
+      </Button>
+    </section>
+  );
+}
+
+const HistoryRailItem = memo(function HistoryRailItem({
+  session,
+  collapsed,
+  onResume,
+}: {
+  session: ResumableSession;
+  collapsed: boolean;
+  onResume: (sessionId: string) => void;
+}) {
+  const title = titleForHistorySession(session);
+  return (
+    <button
+      type="button"
+      onClick={() => onResume(session.sessionId)}
+      title={title}
+      aria-label={`Resume ${title}`}
+      className={cn(
+        "group flex w-full min-w-0 items-center gap-2 rounded-lg py-1.5 text-left outline-none transition hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary/60",
+        collapsed ? "justify-center px-0" : "px-2",
+      )}
+    >
+      <span className="relative flex size-6 shrink-0 items-center justify-center">
+        <img
+          src={agentIconSrc(session.agent)}
+          alt={agentIconAlt(session.agent)}
+          className="size-6 rounded-md opacity-80"
+        />
+        <span className="absolute -bottom-0.5 -right-0.5 grid size-3.5 place-items-center rounded-full bg-card text-muted-foreground ring-2 ring-card">
+          <RotateCcw className="size-2.5" />
+        </span>
+      </span>
+      {!collapsed ? (
+        <>
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="truncate text-[13px] font-medium leading-tight">{title}</span>
+            <span className="truncate text-[11px] leading-tight text-muted-foreground">
+              {historyMeta(session)}
+            </span>
+          </span>
+          <RotateCcw className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition group-hover:opacity-100" />
+        </>
+      ) : null}
+    </button>
   );
 });
 
